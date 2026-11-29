@@ -1,6 +1,6 @@
 # audio
 Single-file audio abstraction (audio.c).
-OSS and TinyALSA backends.
+PulseAudio/PipeWire, OSS and TinyALSA backends.
 Compile-time backend selection.
 
 Contract:
@@ -11,7 +11,53 @@ Contract:
 Backend selection
 Control backends at compile time:
 
+    -DAUDIO_HAVE_PULSE – enable the shared sound-server backend
     -DAUDIO_HAVE_OSS – enable OSS
     -DAUDIO_HAVE_TINYALSA – enable TinyALSA
 
-If both are enabled, OSS is tried first; TinyALSA is the fallback.
+audio_init() tries them in this order: Pulse, OSS, TinyALSA.
+
+Pulse backend
+OSS and TinyALSA open the sound card directly, so other programs
+cannot play while yours runs. The Pulse backend instead sends audio
+to the desktop sound server, which mixes it with every other program.
+
+It speaks the PulseAudio native protocol itself over the server's
+Unix socket. PipeWire serves the same protocol (pipewire-pulse), so
+it works on both. No libpulse, libpipewire or alsa-lib is linked,
+and the program can still be linked with -static (glibc or musl).
+
+Socket lookup: $PULSE_SERVER (unix: paths only), $PULSE_RUNTIME_PATH,
+$XDG_RUNTIME_DIR/pulse/native, /run/user/<uid>/pulse/native,
+/var/run/pulse/native.
+
+Optional settings:
+
+    -DAUDIO_PULSE_APP_NAME="\"name\"" – name shown in the volume mixer
+    -DAUDIO_PULSE_LATENCY_MS=50 – server-side buffer length
+
+audio_write() waits only until the server has room for more audio,
+the same way a write to /dev/dsp waits.
+
+Closing
+    audio_close() – plays out the buffered audio, then closes
+    audio_drop()  – discards the buffered audio and closes at once
+
+TinyALSA rates
+TinyALSA opens the hardware directly, so only rates the sound chip
+supports natively work. If the requested rate is refused, the device
+is opened at 48000 Hz (or 44100 Hz) and audio.c resamples (linear).
+
+Example: wavplay
+examples/wavplay.c is a small WAV player built on audio.c. It plays
+uncompressed PCM WAV (8 or 16 bit, mono or stereo, any rate) and
+doubles as a test tool for each backend.
+
+    cc -O2 -DAUDIO_HAVE_PULSE -DAUDIO_HAVE_OSS -DAUDIO_HAVE_TINYALSA \
+       -I. examples/wavplay.c audio.c pcm.c -o wavplay -static
+
+    ./wavplay file.wav               # normal backend order
+    ./wavplay -b pulse file.wav      # force one backend
+    ./wavplay -b oss - < file.wav    # read from stdin
+
+Ctrl-C stops playback at once (audio_drop); a second Ctrl-C kills it.

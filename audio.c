@@ -37,6 +37,12 @@
 #ifdef AUDIO_HAVE_TINYALSA
 	#include "asoundlib.h"
 #endif
+#ifdef AUDIO_HAVE_PULSE
+	#include <poll.h>
+	#include <stdlib.h>
+	#include <sys/socket.h>
+	#include <sys/un.h>
+#endif
 
 //at main.c compile time include pcm.c (and pcm.h)
 //and audio.c
@@ -57,13 +63,19 @@ static struct pcm *tiny_pcm;
 #ifdef AUDIO_HAVE_OSS
 static int audio_init_oss(int rate, int channels);
 static int audio_write_oss(const int16_t *pcm, int frames);
-static void audio_close_oss(void);
+static void audio_close_oss(int drain);
 #endif
 
 #ifdef AUDIO_HAVE_TINYALSA
 static int audio_init_tinyalsa(int rate, int channels);
 static int audio_write_tinyalsa(const int16_t *pcm, int frames);
-static void audio_close_tinyalsa(void);
+static void audio_close_tinyalsa(int drain);
+#endif
+
+#ifdef AUDIO_HAVE_PULSE
+static int audio_init_pulse(int rate, int channels);
+static int audio_write_pulse(const int16_t *pcm, int frames);
+static void audio_close_pulse(int drain);
 #endif
 
 enum audio_backend audio_get_backend(void) {
@@ -75,6 +87,10 @@ int audio_init_backend(enum audio_backend backend, int rate, int channels) {
         return -1;
 
     audio_close();
+#ifdef AUDIO_HAVE_PULSE
+    if (backend == AUDIO_BACKEND_PULSE)
+        return audio_init_pulse(rate, channels);
+#endif
 #ifdef AUDIO_HAVE_OSS
     if (backend == AUDIO_BACKEND_OSS)
         return audio_init_oss(rate, channels);
@@ -88,14 +104,22 @@ int audio_init_backend(enum audio_backend backend, int rate, int channels) {
 
 int audio_init(int rate, int channels) {
     /*
-     * Choose the desired policy here. This version tries OSS first,
-     * then TinyALSA.
+     * Choose the desired policy here. This version tries the shared
+     * sound server (PulseAudio / PipeWire) first, then OSS, then
+     * TinyALSA. The last two take the device exclusively.
      */
-#ifdef AUDIO_HAVE_OSS
-    if (audio_init_backend(AUDIO_BACKEND_OSS, rate, channels) == 0) 
+#ifdef AUDIO_HAVE_PULSE
+    if (audio_init_backend(AUDIO_BACKEND_PULSE, rate, channels) == 0)
         return 0;
 #endif
-#if defined AUDIO_HAVE_OSS && AUDIO_HAVE_TINYALSA
+#if defined(AUDIO_HAVE_PULSE) && (defined(AUDIO_HAVE_OSS) || defined(AUDIO_HAVE_TINYALSA))
+    fprintf(stderr, "Audio: sound server unavailable; trying device\n");
+#endif
+#ifdef AUDIO_HAVE_OSS
+    if (audio_init_backend(AUDIO_BACKEND_OSS, rate, channels) == 0)
+        return 0;
+#endif
+#if defined(AUDIO_HAVE_OSS) && defined(AUDIO_HAVE_TINYALSA)
     fprintf(stderr, "Audio: OSS unavailable; trying TinyALSA\n");
 #endif
 #ifdef AUDIO_HAVE_TINYALSA
@@ -112,6 +136,10 @@ int audio_write(const int16_t *pcm, int frames) {
         return -1;
 
     switch (current_backend) {
+#ifdef AUDIO_HAVE_PULSE
+    case AUDIO_BACKEND_PULSE:
+        return audio_write_pulse(pcm, frames);
+#endif
 #ifdef AUDIO_HAVE_OSS
     case AUDIO_BACKEND_OSS:
         return audio_write_oss(pcm, frames);
@@ -125,16 +153,21 @@ int audio_write(const int16_t *pcm, int frames) {
     }
 }
 
-void audio_close(void) {
+static void audio_close_mode(int drain) {
     switch (current_backend) {
+#ifdef AUDIO_HAVE_PULSE
+    case AUDIO_BACKEND_PULSE:
+        audio_close_pulse(drain);
+        break;
+#endif
 #ifdef AUDIO_HAVE_OSS
     case AUDIO_BACKEND_OSS:
-        audio_close_oss();
+        audio_close_oss(drain);
         break;
 #endif
 #ifdef AUDIO_HAVE_TINYALSA
     case AUDIO_BACKEND_TINYALSA:
-        audio_close_tinyalsa();
+        audio_close_tinyalsa(drain);
         break;
 #endif
     default:
@@ -144,6 +177,14 @@ void audio_close(void) {
     current_backend = AUDIO_BACKEND_NONE;
     audio_rate = 0;
     audio_channels = 0;
+}
+
+void audio_close(void) {
+    audio_close_mode(1);
+}
+
+void audio_drop(void) {
+    audio_close_mode(0);
 }
 
 //OSS backend
@@ -240,9 +281,9 @@ static int audio_write_oss(const int16_t *pcm, int frames) {
     return write_all(oss_fd, pcm, bytes);
 }
 
-static void audio_close_oss(void) {
+static void audio_close_oss(int drain) {
     if (oss_fd >= 0) {
-		(void)ioctl(oss_fd, SNDCTL_DSP_SYNC, 0);
+        (void)ioctl(oss_fd, drain ? SNDCTL_DSP_SYNC : SNDCTL_DSP_RESET, 0);
         close(oss_fd);
         oss_fd = -1;
     }
@@ -250,7 +291,22 @@ static void audio_close_oss(void) {
 #endif
 //TinyALSA backend
 #ifdef AUDIO_HAVE_TINYALSA
-static int audio_init_tinyalsa(int rate, int channels) {
+/*
+ * TinyALSA opens the hardware directly (no ALSA plug layer), so only
+ * rates the chip supports natively work. If the requested rate is
+ * refused, open at a common rate and resample linearly here.
+ */
+#define TINY_OUT_SAMPLES 8192       /* int16 values per pcm_write() */
+#define TINY_MAX_CHANNELS 8         /* when resampling */
+
+static int tiny_in_rate;            /* rate the caller writes at */
+static int tiny_out_rate;           /* rate the device runs at */
+static uint32_t tiny_step;          /* in/out rate, 16.16 fixed point */
+static uint32_t tiny_pos;           /* position, 16.16, from tiny_prev */
+static int16_t tiny_prev[TINY_MAX_CHANNELS];
+static int16_t tiny_out[TINY_OUT_SAMPLES];
+
+static struct pcm *tiny_open(int rate, int channels) {
     struct pcm_config config = {
         .channels = (unsigned int)channels,
         .rate = (unsigned int)rate,
@@ -261,52 +317,691 @@ static int audio_init_tinyalsa(int rate, int channels) {
         .stop_threshold = 0,
         .silence_threshold = 0
     };
+    struct pcm *p = pcm_open(0, 0, PCM_OUT, &config);
 
-    tiny_pcm = pcm_open(0, 0, PCM_OUT, &config);
+    if (p && !pcm_is_ready(p)) {
+        fprintf(stderr, "TinyALSA: %d Hz: %s\n", rate, pcm_get_error(p));
+        pcm_close(p);
+        p = NULL;
+    }
+    return p;
+}
+
+static int audio_init_tinyalsa(int rate, int channels) {
+    static const int fallback[] = { 48000, 44100 };
+    int out_rate = rate;
+    size_t i;
+
+    tiny_pcm = tiny_open(rate, channels);
+    for (i = 0; !tiny_pcm && channels <= TINY_MAX_CHANNELS &&
+                i < sizeof(fallback) / sizeof(fallback[0]); i++) {
+        if (fallback[i] == rate)
+            continue;
+        out_rate = fallback[i];
+        tiny_pcm = tiny_open(out_rate, channels);
+    }
     if (!tiny_pcm) {
-        fprintf(stderr, "TinyALSA: pcm_open returned NULL\n");
+        fprintf(stderr, "TinyALSA: could not open device\n");
         return -1;
     }
 
-    if (!pcm_is_ready(tiny_pcm)) {
-        fprintf(stderr, "TinyALSA: %s\n", pcm_get_error(tiny_pcm));
-        pcm_close(tiny_pcm);
-        tiny_pcm = NULL;
-        return -1;
-    }
+    tiny_in_rate = rate;
+    tiny_out_rate = out_rate;
+    tiny_step = (uint32_t)(((uint64_t)rate << 16) / (uint64_t)out_rate);
+    tiny_pos = 0;
+    memset(tiny_prev, 0, sizeof(tiny_prev));
 
     audio_rate = rate;
     audio_channels = channels;
     current_backend = AUDIO_BACKEND_TINYALSA;
 
-    fprintf(stderr, "Audio: TinyALSA %d Hz, %d channel(s), S16_LE\n",
-            rate, channels);
+    if (out_rate != rate)
+        fprintf(stderr, "Audio: TinyALSA %d Hz (resampled to %d Hz), "
+                "%d channel(s), S16_LE\n", rate, out_rate, channels);
+    else
+        fprintf(stderr, "Audio: TinyALSA %d Hz, %d channel(s), S16_LE\n",
+                rate, channels);
 
+    return 0;
+}
+
+static int tiny_write_raw(const int16_t *pcm, size_t samples) {
+    if (pcm_write(tiny_pcm, pcm,
+                  (unsigned int)(samples * sizeof(*pcm))) < 0) {
+        fprintf(stderr, "TinyALSA: pcm_write: %s\n", pcm_get_error(tiny_pcm));
+        return -1;
+    }
     return 0;
 }
 
 static int audio_write_tinyalsa(const int16_t *pcm, int frames) {
-    unsigned int bytes;
-    int rc;
+    const int ch = audio_channels;
+    const uint32_t n = (uint32_t)frames;
+    size_t used = 0;
 
     if (!tiny_pcm)
         return -1;
 
-    bytes = (unsigned int)((size_t)frames * (size_t)audio_channels * sizeof(*pcm));
+    if (tiny_out_rate == tiny_in_rate)
+        return tiny_write_raw(pcm, (size_t)frames * (size_t)ch);
 
-    rc = pcm_write(tiny_pcm, pcm, bytes);
-    if (rc < 0) {
-        fprintf(stderr, "TinyALSA: pcm_write: %s\n", pcm_get_error(tiny_pcm));
-        return -1;
+    /*
+     * Linear interpolation. Frame 0 is the last frame of the previous
+     * call (tiny_prev), frames 1..n are this call's input.
+     */
+    while ((tiny_pos >> 16) < n) {
+        uint32_t idx = tiny_pos >> 16;
+        int32_t f = (int32_t)(tiny_pos & 0xFFFFu);
+        const int16_t *a = idx == 0 ? tiny_prev : pcm + (size_t)(idx - 1) * ch;
+        const int16_t *b = pcm + (size_t)idx * ch;
+        int c;
+
+        for (c = 0; c < ch; c++)
+            tiny_out[used++] = (int16_t)(a[c] + (((int32_t)b[c] - a[c]) * f >> 16));
+
+        if (used + (size_t)ch > TINY_OUT_SAMPLES) {
+            if (tiny_write_raw(tiny_out, used) < 0)
+                return -1;
+            used = 0;
+        }
+        tiny_pos += tiny_step;
     }
+    tiny_pos -= n << 16;
+    memcpy(tiny_prev, pcm + (size_t)(n - 1) * ch, (size_t)ch * sizeof(*pcm));
 
-    return 0;
+    return used ? tiny_write_raw(tiny_out, used) : 0;
 }
 
-static void audio_close_tinyalsa(void) {
+static void audio_close_tinyalsa(int drain) {
     if (tiny_pcm) {
+        if (drain)
+            (void)pcm_drain(tiny_pcm);  /* close alone drops queued audio */
         pcm_close(tiny_pcm);
         tiny_pcm = NULL;
     }
+}
+#endif
+//PulseAudio backend (native protocol, no libpulse)
+#ifdef AUDIO_HAVE_PULSE
+/*
+ * Talks the PulseAudio native protocol directly over its Unix socket.
+ * The same protocol is served by PipeWire (pipewire-pulse), so this
+ * works on both. The sound device stays shared with other programs.
+ *
+ * Nothing is linked: only socket(), connect(), send(), recv(), poll()
+ * and getenv() are used, so the program can still be linked statically
+ * (glibc or musl). No getpwuid(), so no NSS issues with static glibc.
+ *
+ * Optional compile-time settings:
+ *   -DAUDIO_PULSE_APP_NAME="\"mygame\""  name shown in the mixer
+ *   -DAUDIO_PULSE_LATENCY_MS=50          target buffer length
+ */
+#ifndef AUDIO_PULSE_APP_NAME
+#define AUDIO_PULSE_APP_NAME "audio"
+#endif
+#ifndef AUDIO_PULSE_LATENCY_MS
+#define AUDIO_PULSE_LATENCY_MS 50
+#endif
+
+#define PULSE_VERSION                   32u
+#define PULSE_CMD_ERROR                 0u
+#define PULSE_CMD_REPLY                 2u
+#define PULSE_CMD_CREATE_PLAYBACK       3u
+#define PULSE_CMD_DELETE_PLAYBACK       4u
+#define PULSE_CMD_AUTH                  8u
+#define PULSE_CMD_SET_CLIENT_NAME       9u
+#define PULSE_CMD_DRAIN_PLAYBACK        12u
+#define PULSE_CMD_REQUEST               61u
+#define PULSE_CMD_PLAYBACK_KILLED       64u
+#define PULSE_CONTROL                   0xFFFFFFFFu
+#define PULSE_INVALID                   0xFFFFFFFFu
+#define PULSE_COOKIE_LEN                256
+#define PULSE_SAMPLE_S16LE              3
+#define PULSE_VOLUME_NORM               0x10000u
+#define PULSE_MAX_CHUNK                 65536u
+#define PULSE_RX_MAX                    65536u
+
+static int pulse_fd = -1;
+static uint32_t pulse_version;          /* negotiated protocol version */
+static uint32_t pulse_tag;              /* next request tag */
+static uint32_t pulse_channel = PULSE_INVALID;
+static size_t pulse_requested;          /* bytes the server asked for */
+static int pulse_dead;
+static unsigned char pulse_rx[PULSE_RX_MAX];
+static size_t pulse_rx_len;
+
+/* Outgoing "tagstruct" (PulseAudio's typed serialisation format). */
+struct pulse_ts {
+    unsigned char b[1024];
+    size_t n;
+    int err;
+};
+
+static void ts_raw(struct pulse_ts *t, const void *p, size_t n) {
+    if (t->err || n > sizeof(t->b) - t->n) {
+        t->err = 1;
+        return;
+    }
+    memcpy(t->b + t->n, p, n);
+    t->n += n;
+}
+
+static void ts_byte(struct pulse_ts *t, unsigned v) {
+    unsigned char c = (unsigned char)v;
+    ts_raw(t, &c, 1);
+}
+
+static void ts_be32(struct pulse_ts *t, uint32_t v) {
+    unsigned char c[4];
+    c[0] = (unsigned char)(v >> 24);
+    c[1] = (unsigned char)(v >> 16);
+    c[2] = (unsigned char)(v >> 8);
+    c[3] = (unsigned char)v;
+    ts_raw(t, c, 4);
+}
+
+static void ts_u32(struct pulse_ts *t, uint32_t v) { ts_byte(t, 'L'); ts_be32(t, v); }
+static void ts_u8(struct pulse_ts *t, unsigned v)  { ts_byte(t, 'B'); ts_byte(t, v); }
+static void ts_bool(struct pulse_ts *t, int v)     { ts_byte(t, v ? '1' : '0'); }
+
+static void ts_str(struct pulse_ts *t, const char *s) {
+    if (!s) {
+        ts_byte(t, 'N');
+        return;
+    }
+    ts_byte(t, 't');
+    ts_raw(t, s, strlen(s) + 1);
+}
+
+static void ts_arb(struct pulse_ts *t, const void *p, uint32_t n) {
+    ts_byte(t, 'x');
+    ts_be32(t, n);
+    ts_raw(t, p, n);
+}
+
+/* A proplist holding one string property. */
+static void ts_proplist1(struct pulse_ts *t, const char *key, const char *val) {
+    uint32_t n = (uint32_t)strlen(val) + 1;
+
+    ts_byte(t, 'P');
+    ts_str(t, key);
+    ts_u32(t, n);
+    ts_arb(t, val, n);
+    ts_str(t, NULL);
+}
+
+static void ts_command(struct pulse_ts *t, uint32_t cmd) {
+    t->n = 0;
+    t->err = 0;
+    ts_u32(t, cmd);
+    ts_u32(t, pulse_tag);
+}
+
+static uint32_t pulse_be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static int pulse_rx_u32(size_t *pos, uint32_t *v) {
+    if (*pos + 5 > pulse_rx_len || pulse_rx[*pos] != 'L')
+        return -1;
+    *v = pulse_be32(pulse_rx + *pos + 1);
+    *pos += 5;
+    return 0;
+}
+
+static int pulse_send_all(const void *data, size_t bytes) {
+    const unsigned char *p = data;
+
+    while (bytes != 0) {
+        ssize_t n = send(pulse_fd, p, bytes, MSG_NOSIGNAL);
+
+        if (n > 0) {
+            p += n;
+            bytes -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        return -1;
+    }
+    return 0;
+}
+
+static int pulse_recv_all(void *data, size_t bytes) {
+    unsigned char *p = data;
+
+    while (bytes != 0) {
+        ssize_t n = recv(pulse_fd, p, bytes, 0);
+
+        if (n > 0) {
+            p += n;
+            bytes -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        return -1;              /* error or server closed */
+    }
+    return 0;
+}
+
+/* Every packet: 5 big-endian u32 (length, channel, offset hi/lo, flags). */
+static int pulse_send_packet(uint32_t channel, const void *p, size_t n) {
+    unsigned char hdr[20];
+    uint32_t v[5];
+    int i;
+
+    v[0] = (uint32_t)n;
+    v[1] = channel;
+    v[2] = v[3] = v[4] = 0;     /* offset 0, seek relative */
+    for (i = 0; i < 5; i++) {
+        hdr[i * 4 + 0] = (unsigned char)(v[i] >> 24);
+        hdr[i * 4 + 1] = (unsigned char)(v[i] >> 16);
+        hdr[i * 4 + 2] = (unsigned char)(v[i] >> 8);
+        hdr[i * 4 + 3] = (unsigned char)v[i];
+    }
+    if (pulse_send_all(hdr, sizeof(hdr)) < 0 || pulse_send_all(p, n) < 0)
+        return -1;
+    return 0;
+}
+
+/*
+ * Read one packet. Returns 1 if a control packet is now in pulse_rx,
+ * 0 if something else was skipped, -1 on error.
+ * Asynchronous server messages (buffer requests, stream killed) are
+ * handled here.
+ */
+static int pulse_read_packet(void) {
+    unsigned char hdr[20];
+    uint32_t len, channel, cmd, tag, ch, bytes;
+    size_t pos = 0;
+
+    pulse_rx_len = 0;
+    if (pulse_recv_all(hdr, sizeof(hdr)) < 0)
+        return -1;
+
+    len = pulse_be32(hdr);
+    channel = pulse_be32(hdr + 4);
+
+    if (channel != PULSE_CONTROL || len > PULSE_RX_MAX) {
+        while (len != 0) {
+            uint32_t n = len < PULSE_RX_MAX ? len : PULSE_RX_MAX;
+            if (pulse_recv_all(pulse_rx, n) < 0)
+                return -1;
+            len -= n;
+        }
+        return 0;
+    }
+
+    if (pulse_recv_all(pulse_rx, len) < 0)
+        return -1;
+    pulse_rx_len = len;
+
+    if (pulse_rx_u32(&pos, &cmd) < 0 || pulse_rx_u32(&pos, &tag) < 0)
+        return 1;
+
+    if (cmd == PULSE_CMD_REQUEST) {
+        if (pulse_rx_u32(&pos, &ch) == 0 && pulse_rx_u32(&pos, &bytes) == 0 &&
+            ch == pulse_channel)
+            pulse_requested += bytes;
+    } else if (cmd == PULSE_CMD_PLAYBACK_KILLED) {
+        if (pulse_rx_u32(&pos, &ch) == 0 && ch == pulse_channel)
+            pulse_dead = 1;
+    }
+    return 1;
+}
+
+/* Send a command built with ts_command() and wait for its reply. */
+static int pulse_request(struct pulse_ts *t, size_t *pos) {
+    uint32_t tag = pulse_tag++;
+
+    if (t->err)
+        return -1;
+    if (pulse_send_packet(PULSE_CONTROL, t->b, t->n) < 0)
+        return -1;
+
+    for (;;) {
+        uint32_t cmd, rtag, error = 0;
+        size_t p = 0;
+        int r = pulse_read_packet();
+
+        if (r < 0)
+            return -1;
+        if (r == 0 || pulse_rx_u32(&p, &cmd) < 0 || pulse_rx_u32(&p, &rtag) < 0)
+            continue;
+        if (rtag != tag)
+            continue;
+        if (cmd == PULSE_CMD_REPLY) {
+            *pos = p;
+            return 0;
+        }
+        if (cmd == PULSE_CMD_ERROR)
+            (void)pulse_rx_u32(&p, &error);
+        fprintf(stderr, "Pulse: server refused request (error %u)\n",
+                (unsigned)error);
+        return -1;
+    }
+}
+
+/* Read every packet already waiting. With timeout -1, wait for one. */
+static int pulse_poll_input(int timeout) {
+    for (;;) {
+        struct pollfd pfd;
+        int r;
+
+        pfd.fd = pulse_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        r = poll(&pfd, 1, timeout);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (r == 0)
+            return 0;
+        if (pulse_read_packet() < 0)
+            return -1;
+        timeout = 0;
+    }
+}
+
+static int pulse_try_socket(const char *path) {
+    struct sockaddr_un sa;
+    int fd;
+
+    if (!path || !*path || strlen(path) >= sizeof(sa.sun_path))
+        return -1;
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, path, strlen(path) + 1);
+
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int pulse_connect(void) {
+    char path[256];
+    const char *s;
+    int fd;
+
+    /* PULSE_SERVER=unix:/path or /path (first entry only; no TCP) */
+    s = getenv("PULSE_SERVER");
+    if (s) {
+        size_t n;
+        if (strncmp(s, "unix:", 5) == 0)
+            s += 5;
+        n = strcspn(s, " ");
+        if (s[0] == '/' && n < sizeof(path)) {
+            memcpy(path, s, n);
+            path[n] = '\0';
+            if ((fd = pulse_try_socket(path)) >= 0)
+                return fd;
+        }
+    }
+
+    if ((s = getenv("PULSE_RUNTIME_PATH")) != NULL) {
+        snprintf(path, sizeof(path), "%s/native", s);
+        if ((fd = pulse_try_socket(path)) >= 0)
+            return fd;
+    }
+    if ((s = getenv("XDG_RUNTIME_DIR")) != NULL) {
+        snprintf(path, sizeof(path), "%s/pulse/native", s);
+        if ((fd = pulse_try_socket(path)) >= 0)
+            return fd;
+    }
+    snprintf(path, sizeof(path), "/run/user/%u/pulse/native",
+             (unsigned)getuid());
+    if ((fd = pulse_try_socket(path)) >= 0)
+        return fd;
+
+    return pulse_try_socket("/var/run/pulse/native");   /* system mode */
+}
+
+static int pulse_read_cookie_file(const char *path, unsigned char *cookie) {
+    int fd, ok;
+
+    if (!path)
+        return -1;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ok = read(fd, cookie, PULSE_COOKIE_LEN) == PULSE_COOKIE_LEN;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+/*
+ * The cookie is only needed if the server does not accept us from the
+ * Unix credentials (same uid), which the kernel passes automatically.
+ * PipeWire ignores it. Missing cookie: send zeros.
+ */
+static void pulse_load_cookie(unsigned char *cookie) {
+    char path[256];
+    const char *s;
+
+    if (pulse_read_cookie_file(getenv("PULSE_COOKIE"), cookie) == 0)
+        return;
+    if ((s = getenv("XDG_CONFIG_HOME")) != NULL) {
+        snprintf(path, sizeof(path), "%s/pulse/cookie", s);
+        if (pulse_read_cookie_file(path, cookie) == 0)
+            return;
+    }
+    if ((s = getenv("HOME")) != NULL) {
+        snprintf(path, sizeof(path), "%s/.config/pulse/cookie", s);
+        if (pulse_read_cookie_file(path, cookie) == 0)
+            return;
+        snprintf(path, sizeof(path), "%s/.pulse-cookie", s);
+        if (pulse_read_cookie_file(path, cookie) == 0)
+            return;
+    }
+    memset(cookie, 0, PULSE_COOKIE_LEN);
+}
+
+static void pulse_reset(void) {
+    if (pulse_fd >= 0)
+        close(pulse_fd);
+    pulse_fd = -1;
+    pulse_channel = PULSE_INVALID;
+    pulse_requested = 0;
+    pulse_dead = 0;
+    pulse_tag = 0;
+}
+
+static int audio_init_pulse(int rate, int channels) {
+    unsigned char cookie[PULSE_COOKIE_LEN];
+    struct pulse_ts t;
+    size_t pos;
+    uint32_t v, index, missing, tlength;
+    int i;
+
+    if (channels > 32)
+        return -1;
+
+    pulse_reset();
+    pulse_fd = pulse_connect();
+    if (pulse_fd < 0) {
+        fprintf(stderr, "Pulse: no PulseAudio/PipeWire socket found\n");
+        return -1;
+    }
+
+    /* AUTH: our version (no shm/memfd flags) + cookie */
+    pulse_load_cookie(cookie);
+    ts_command(&t, PULSE_CMD_AUTH);
+    ts_u32(&t, PULSE_VERSION);
+    ts_arb(&t, cookie, PULSE_COOKIE_LEN);
+    if (pulse_request(&t, &pos) < 0 || pulse_rx_u32(&pos, &v) < 0) {
+        fprintf(stderr, "Pulse: authentication failed\n");
+        goto fail;
+    }
+    v &= 0xFFFFu;
+    pulse_version = v < PULSE_VERSION ? v : PULSE_VERSION;
+    if (pulse_version < 13) {
+        fprintf(stderr, "Pulse: server protocol %u too old\n", (unsigned)v);
+        goto fail;
+    }
+
+    ts_command(&t, PULSE_CMD_SET_CLIENT_NAME);
+    ts_proplist1(&t, "application.name", AUDIO_PULSE_APP_NAME);
+    if (pulse_request(&t, &pos) < 0)
+        goto fail;
+
+    /* buffer target, in bytes, frame aligned */
+    tlength = (uint32_t)((uint64_t)rate * AUDIO_PULSE_LATENCY_MS / 1000);
+    if (tlength == 0)
+        tlength = 1;
+    tlength *= (uint32_t)channels * 2u;
+
+    ts_command(&t, PULSE_CMD_CREATE_PLAYBACK);
+    ts_byte(&t, 'a');                           /* sample spec */
+    ts_byte(&t, PULSE_SAMPLE_S16LE);
+    ts_byte(&t, (unsigned)channels);
+    ts_be32(&t, (uint32_t)rate);
+    ts_byte(&t, 'm');                           /* channel map */
+    ts_byte(&t, (unsigned)channels);
+    for (i = 0; i < channels; i++) {
+        if (channels == 1)
+            ts_byte(&t, 0);                     /* mono */
+        else if (channels == 2)
+            ts_byte(&t, 1u + (unsigned)i);      /* front left/right */
+        else
+            ts_byte(&t, 12u + (unsigned)i);     /* aux0.. */
+    }
+    ts_u32(&t, PULSE_INVALID);                  /* sink index: default */
+    ts_str(&t, NULL);                           /* sink name: default */
+    ts_u32(&t, PULSE_INVALID);                  /* maxlength */
+    ts_bool(&t, 0);                             /* corked */
+    ts_u32(&t, tlength);                        /* tlength */
+    ts_u32(&t, PULSE_INVALID);                  /* prebuf */
+    ts_u32(&t, PULSE_INVALID);                  /* minreq */
+    ts_u32(&t, 0);                              /* sync id */
+    ts_byte(&t, 'v');                           /* volume */
+    ts_byte(&t, (unsigned)channels);
+    for (i = 0; i < channels; i++)
+        ts_be32(&t, PULSE_VOLUME_NORM);
+    for (i = 0; i < 7; i++)                     /* v12: no_remap .. variable_rate */
+        ts_bool(&t, 0);
+    ts_bool(&t, 0);                             /* v13: start muted */
+    ts_bool(&t, 1);                             /* adjust latency */
+    ts_proplist1(&t, "media.name", "playback");
+    if (pulse_version >= 14) {
+        ts_bool(&t, 0);                         /* volume set */
+        ts_bool(&t, 0);                         /* early requests */
+    }
+    if (pulse_version >= 15) {
+        ts_bool(&t, 0);                         /* muted set */
+        ts_bool(&t, 0);                         /* don't inhibit suspend */
+        ts_bool(&t, 0);                         /* fail on suspend */
+    }
+    if (pulse_version >= 17)
+        ts_bool(&t, 0);                         /* relative volume */
+    if (pulse_version >= 18)
+        ts_bool(&t, 0);                         /* passthrough */
+    if (pulse_version >= 21)
+        ts_u8(&t, 0);                           /* no format list */
+
+    if (pulse_request(&t, &pos) < 0 ||
+        pulse_rx_u32(&pos, &pulse_channel) < 0 ||
+        pulse_rx_u32(&pos, &index) < 0 ||
+        pulse_rx_u32(&pos, &missing) < 0) {
+        fprintf(stderr, "Pulse: could not create playback stream\n");
+        goto fail;
+    }
+    pulse_requested = missing;
+
+    audio_rate = rate;
+    audio_channels = channels;
+    current_backend = AUDIO_BACKEND_PULSE;
+
+    fprintf(stderr, "Audio: Pulse %d Hz, %d channel(s), S16_LE\n",
+            rate, channels);
+    return 0;
+
+fail:
+    pulse_reset();
+    return -1;
+}
+
+/*
+ * Blocks only until the server has room (like write() on /dev/dsp),
+ * never on the device itself.
+ */
+static int audio_write_pulse(const int16_t *pcm, int frames) {
+    const unsigned char *p = (const unsigned char *)pcm;
+    size_t frame = (size_t)audio_channels * sizeof(*pcm);
+    size_t bytes = (size_t)frames * frame;
+
+    if (pulse_fd < 0)
+        return -1;
+
+    while (bytes != 0) {
+        size_t n;
+
+        if (pulse_poll_input(pulse_requested ? 0 : -1) < 0) {
+            fprintf(stderr, "Pulse: connection lost\n");
+            return -1;
+        }
+        if (pulse_dead) {
+            fprintf(stderr, "Pulse: stream was killed by the server\n");
+            return -1;
+        }
+        if (pulse_requested == 0)
+            continue;
+
+        n = bytes;
+        if (n > pulse_requested)
+            n = pulse_requested;
+        if (n > PULSE_MAX_CHUNK)
+            n = PULSE_MAX_CHUNK;
+        n -= n % frame;
+        if (n == 0)
+            n = frame;
+
+        if (pulse_send_packet(pulse_channel, p, n) < 0) {
+            fprintf(stderr, "Pulse: connection lost\n");
+            return -1;
+        }
+        p += n;
+        bytes -= n;
+        pulse_requested = n < pulse_requested ? pulse_requested - n : 0;
+    }
+    return 0;
+}
+
+static void audio_close_pulse(int drain) {
+    struct pulse_ts t;
+    size_t pos;
+
+    if (pulse_fd < 0)
+        return;
+
+    if (pulse_channel != PULSE_INVALID && !pulse_dead) {
+        int ok = 1;
+
+        /* play out what is buffered, like SNDCTL_DSP_SYNC */
+        if (drain) {
+            ts_command(&t, PULSE_CMD_DRAIN_PLAYBACK);
+            ts_u32(&t, pulse_channel);
+            ok = pulse_request(&t, &pos) == 0;
+        }
+        /* deleting the stream discards anything still queued */
+        if (ok) {
+            ts_command(&t, PULSE_CMD_DELETE_PLAYBACK);
+            ts_u32(&t, pulse_channel);
+            (void)pulse_request(&t, &pos);
+        }
+    }
+    pulse_reset();
 }
 #endif
