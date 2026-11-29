@@ -306,6 +306,8 @@ static uint32_t tiny_pos;           /* position, 16.16, from tiny_prev */
 static int16_t tiny_prev[TINY_MAX_CHANNELS];
 static int16_t tiny_out[TINY_OUT_SAMPLES];
 
+static char tiny_err[128];         /* first open error, shown if all fail */
+
 static struct pcm *tiny_open(int rate, int channels) {
     struct pcm_config config = {
         .channels = (unsigned int)channels,
@@ -320,7 +322,9 @@ static struct pcm *tiny_open(int rate, int channels) {
     struct pcm *p = pcm_open(0, 0, PCM_OUT, &config);
 
     if (p && !pcm_is_ready(p)) {
-        fprintf(stderr, "TinyALSA: %d Hz: %s\n", rate, pcm_get_error(p));
+        if (!tiny_err[0])
+            snprintf(tiny_err, sizeof(tiny_err), "%d Hz: %s",
+                     rate, pcm_get_error(p));
         pcm_close(p);
         p = NULL;
     }
@@ -332,6 +336,7 @@ static int audio_init_tinyalsa(int rate, int channels) {
     int out_rate = rate;
     size_t i;
 
+    tiny_err[0] = '\0';
     tiny_pcm = tiny_open(rate, channels);
     for (i = 0; !tiny_pcm && channels <= TINY_MAX_CHANNELS &&
                 i < sizeof(fallback) / sizeof(fallback[0]); i++) {
@@ -341,7 +346,8 @@ static int audio_init_tinyalsa(int rate, int channels) {
         tiny_pcm = tiny_open(out_rate, channels);
     }
     if (!tiny_pcm) {
-        fprintf(stderr, "TinyALSA: could not open device\n");
+        fprintf(stderr, "TinyALSA: could not open device (%s)\n",
+                tiny_err[0] ? tiny_err : "pcm_open failed");
         return -1;
     }
 
