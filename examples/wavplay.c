@@ -48,8 +48,8 @@
 static volatile sig_atomic_t stop;
 
 static void on_signal(int sig) {
-    (void)sig;
     stop = 1;
+    signal(sig, SIG_DFL);   /* a second Ctrl-C kills the program */
 }
 
 static uint32_t le32(const unsigned char *p) {
@@ -203,13 +203,13 @@ int main(int argc, char **argv) {
 
     /*
      * sigaction, not signal(): same behaviour on glibc, musl and uClibc.
-     * SA_RESETHAND: a second Ctrl-C kills the program the normal way.
+     * No SA_RESTART, so a blocked read returns on Ctrl-C.
      */
     {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_signal;
-        sa.sa_flags = SA_RESETHAND;
+        sa.sa_flags = 0;
         sigemptyset(&sa.sa_mask);
         sigaction(SIGINT, &sa, NULL);
         sigaction(SIGTERM, &sa, NULL);
