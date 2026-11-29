@@ -28,7 +28,8 @@
 enum audio_backend {
 	AUDIO_BACKEND_NONE = 0,
     AUDIO_BACKEND_OSS,
-    AUDIO_BACKEND_TINYALSA
+    AUDIO_BACKEND_TINYALSA,
+    AUDIO_BACKEND_PULSE
 };
 
 /*
@@ -40,7 +41,8 @@ enum audio_backend {
 int  audio_init(int rate, int channels);
 int  audio_init_backend(enum audio_backend backend, int rate, int channels);
 int  audio_write(const int16_t *pcm, int samples);
-void audio_close(void);
+void audio_close(void);  /* plays out buffered audio, then closes */
+void audio_drop(void);   /* discards buffered audio, closes at once */
 
 enum audio_backend audio_get_backend(void);
 
