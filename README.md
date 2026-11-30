@@ -43,10 +43,15 @@ Closing
     audio_close() – plays out the buffered audio, then closes
     audio_drop()  – discards the buffered audio and closes at once
 
-TinyALSA rates
-TinyALSA opens the hardware directly, so only rates the sound chip
-supports natively work. If the requested rate is refused, the device
-is opened at 48000 Hz (or 44100 Hz) and audio.c resamples (linear).
+Sample rates
+The caller's rate is always kept: if a device can't run at it,
+audio.c resamples (linear) to the rate the device runs at.
+    Pulse – the sound server resamples
+    OSS – the device may offer another rate; audio.c resamples to it
+    TinyALSA – opens the hardware directly, so only rates the sound
+        chip supports natively work. If the requested rate is refused,
+        the device is opened at 48000 Hz (or 44100 Hz) and audio.c
+        resamples to it
 
 Example: wavplay
 examples/wavplay.c is a small WAV player built on audio.c. It plays
