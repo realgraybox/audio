@@ -54,6 +54,20 @@ static int audio_channels;
 
 #ifdef AUDIO_HAVE_OSS
 static int oss_fd = -1;
+static int oss_frag_bytes;          /* fragment size the driver uses (0 = unknown) */
+static long long oss_written;       /* bytes written to the device since it was set up */
+
+/*
+ * Fragments to ask the OSS driver for: 0xMMMMSSSS = MMMM fragments of 2^SSSS
+ * bytes. 16 x 4096 bytes is 16 x 21 ms at 48 kHz stereo. Some drivers choose
+ * huge fragments by themselves (seen: ALSA's OSS emulation on Intel HDA, 32 x
+ * 512 ms) and only count a fragment as queued once it is full. It is only a
+ * request; drivers may round it (the same driver then gave 16 x 128 ms) or
+ * ignore it.
+ */
+#ifndef AUDIO_OSS_FRAGMENT
+#define AUDIO_OSS_FRAGMENT 0x0010000C
+#endif
 #endif
 
 #ifdef AUDIO_HAVE_TINYALSA
@@ -63,13 +77,19 @@ static struct pcm *tiny_pcm;
 #ifdef AUDIO_HAVE_OSS
 static int audio_init_oss(int rate, int channels);
 static int audio_write_oss(const int16_t *pcm, int frames);
+static int audio_queued_oss(void);
 static void audio_close_oss(int drain);
 #endif
 
 #ifdef AUDIO_HAVE_TINYALSA
 static int audio_init_tinyalsa(int rate, int channels);
 static int audio_write_tinyalsa(const int16_t *pcm, int frames);
+static int audio_queued_tinyalsa(void);
 static void audio_close_tinyalsa(int drain);
+#endif
+
+#if defined(AUDIO_HAVE_OSS) || defined(AUDIO_HAVE_TINYALSA)
+static int rs_to_caller(long long device_frames);
 #endif
 
 #ifdef AUDIO_HAVE_PULSE
@@ -80,6 +100,14 @@ static void audio_close_pulse(int drain);
 
 enum audio_backend audio_get_backend(void) {
     return current_backend;
+}
+
+int audio_fragment_frames(void) {
+#ifdef AUDIO_HAVE_OSS
+    if (current_backend == AUDIO_BACKEND_OSS && audio_channels > 0)
+        return rs_to_caller(oss_frag_bytes / (audio_channels * (int)sizeof(int16_t)));
+#endif
+    return 0;
 }
 
 int audio_init_backend(enum audio_backend backend, int rate, int channels) {
@@ -153,6 +181,21 @@ int audio_write(const int16_t *pcm, int frames) {
     }
 }
 
+int audio_queued_frames(void) {
+    switch (current_backend) {
+#ifdef AUDIO_HAVE_OSS
+    case AUDIO_BACKEND_OSS:
+        return audio_queued_oss();
+#endif
+#ifdef AUDIO_HAVE_TINYALSA
+    case AUDIO_BACKEND_TINYALSA:
+        return audio_queued_tinyalsa();
+#endif
+    default:
+        return -1;      /* Pulse: not yet; see the README */
+    }
+}
+
 static void audio_close_mode(int drain) {
     switch (current_backend) {
 #ifdef AUDIO_HAVE_PULSE
@@ -204,6 +247,15 @@ static uint32_t rs_step;            /* in/out rate, 16.16 fixed point */
 static uint32_t rs_pos;             /* position, 16.16, from rs_prev */
 static int16_t rs_prev[RS_MAX_CHANNELS];
 static int16_t rs_out[RS_OUT_SAMPLES];
+
+/* Device frames (at the device rate) in the caller's frames */
+static int rs_to_caller(long long device_frames) {
+    if (device_frames <= 0)
+        return 0;
+    if (rs_out_rate <= 0 || rs_out_rate == rs_in_rate)
+        return (int)device_frames;
+    return (int)(device_frames * rs_in_rate / rs_out_rate);
+}
 
 static void rs_init(int in_rate, int out_rate) {
     rs_in_rate = in_rate;
@@ -290,6 +342,12 @@ static int audio_init_oss(int rate, int channels) {
     if (ioctl(fd, SNDCTL_DSP_RESET, 0) < 0)
         goto fail;
 
+    /* Must come before the format is set. Failing is not an error. */
+    {
+        int frag = AUDIO_OSS_FRAGMENT;
+        (void)ioctl(fd, SNDCTL_DSP_SETFRAGMENT, &frag);
+    }
+
     if (ioctl(fd, SNDCTL_DSP_SETFMT, &format) < 0)
         goto fail;
 
@@ -323,6 +381,13 @@ static int audio_init_oss(int rate, int channels) {
     audio_rate = rate;
     audio_channels = actual_channels;
     current_backend = AUDIO_BACKEND_OSS;
+    oss_written = 0;
+    oss_frag_bytes = 0;
+    {
+        audio_buf_info bi;
+        if (ioctl(fd, SNDCTL_DSP_GETOSPACE, &bi) == 0 && bi.fragsize > 0)
+            oss_frag_bytes = bi.fragsize;
+    }
 
     if (actual_rate != rate)
         fprintf(stderr, "Audio: OSS %d Hz (resampled to %d Hz), "
@@ -330,6 +395,23 @@ static int audio_init_oss(int rate, int channels) {
     else
         fprintf(stderr, "Audio: OSS %d Hz, %d channel(s), S16_LE\n",
                 audio_rate, audio_channels);
+    if (oss_frag_bytes > actual_rate * audio_channels * 2 / 10)
+        fprintf(stderr, "OSS: the driver uses large fragments (%.0f ms); "
+                "the output delay is higher\n",
+                oss_frag_bytes * 1000.0 / (actual_rate * audio_channels * 2));
+#if defined(AUDIO_DEBUG) || defined(DEBUG_TIMING)
+    {
+        audio_buf_info bi;
+        if (ioctl(fd, SNDCTL_DSP_GETOSPACE, &bi) == 0) {
+            int bytes = bi.fragstotal * bi.fragsize;
+            fprintf(stderr, "DEBUG_TIMING: OSS buffer %d fragments x %d bytes = %d bytes = %.1f ms\n",
+                    bi.fragstotal, bi.fragsize, bytes,
+                    bytes * 1000.0 / (actual_rate * audio_channels * 2));
+        } else {
+            fprintf(stderr, "DEBUG_TIMING: OSS SNDCTL_DSP_GETOSPACE failed: %s\n", strerror(errno));
+        }
+    }
+#endif
 
     return 0;
 
@@ -340,7 +422,10 @@ fail:
 }
 
 static int oss_write_raw(const int16_t *pcm, size_t samples) {
-    return write_all(oss_fd, pcm, samples * sizeof(*pcm));
+    if (write_all(oss_fd, pcm, samples * sizeof(*pcm)) < 0)
+        return -1;
+    oss_written += (long long)(samples * sizeof(*pcm));
+    return 0;
 }
 
 static int audio_write_oss(const int16_t *pcm, int frames) {
@@ -349,12 +434,39 @@ static int audio_write_oss(const int16_t *pcm, int frames) {
     return rs_write(pcm, frames, audio_channels, oss_write_raw);
 }
 
+/*
+ * Frames written but not yet played, or -1 if the driver cannot tell.
+ * Many drivers only update this once per fragment. Some only count full
+ * fragments: the part of a fragment still being filled is missing from
+ * their report. It is added here, so the result is never less than what is
+ * really queued; with drivers that do count it, it is up to one fragment
+ * more (see audio_fragment_frames).
+ */
+static int audio_queued_oss(void) {
+    int bytes = 0;
+    long long b;
+
+    if (oss_fd < 0 || audio_channels <= 0)
+        return -1;
+    if (ioctl(oss_fd, SNDCTL_DSP_GETODELAY, &bytes) < 0)
+        return -1;
+    b = bytes < 0 ? 0 : bytes;
+    if (oss_frag_bytes > 0) {
+        b += oss_written % oss_frag_bytes;
+        if (b > oss_written)
+            b = oss_written;
+    }
+    return rs_to_caller(b / (audio_channels * (long long)sizeof(int16_t)));
+}
+
 static void audio_close_oss(int drain) {
     if (oss_fd >= 0) {
         (void)ioctl(oss_fd, drain ? SNDCTL_DSP_SYNC : SNDCTL_DSP_RESET, 0);
         close(oss_fd);
         oss_fd = -1;
     }
+    oss_frag_bytes = 0;
+    oss_written = 0;
 }
 #endif
 //TinyALSA backend
@@ -422,6 +534,10 @@ static int audio_init_tinyalsa(int rate, int channels) {
     else
         fprintf(stderr, "Audio: TinyALSA %d Hz, %d channel(s), S16_LE\n",
                 rate, channels);
+#if defined(AUDIO_DEBUG) || defined(DEBUG_TIMING)
+    fprintf(stderr, "DEBUG_TIMING: TinyALSA buffer %u frames = %.1f ms\n",
+            pcm_get_buffer_size(tiny_pcm), pcm_get_buffer_size(tiny_pcm) * 1000.0 / out_rate);
+#endif
 
     return 0;
 }
@@ -439,6 +555,17 @@ static int audio_write_tinyalsa(const int16_t *pcm, int frames) {
     if (!tiny_pcm)
         return -1;
     return rs_write(pcm, frames, audio_channels, tiny_write_raw);
+}
+
+/* Frames written but not yet played. 0 before the stream has started and
+ * after an underrun (the kernel then refuses the query; nothing is queued). */
+static int audio_queued_tinyalsa(void) {
+    long delay;
+
+    if (!tiny_pcm)
+        return -1;
+    delay = pcm_get_delay(tiny_pcm);
+    return delay < 0 ? 0 : rs_to_caller(delay);
 }
 
 static void audio_close_tinyalsa(int drain) {

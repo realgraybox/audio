@@ -39,6 +39,28 @@ Optional settings:
 audio_write() waits only until the server has room for more audio,
 the same way a write to /dev/dsp waits.
 
+Output delay
+    audio_queued_frames() – frames written but not yet played, in the
+        caller's frames (at the caller's rate, also when resampling),
+        or -1 if the backend cannot tell (Pulse, for now)
+    audio_fragment_frames() – the OSS fragment in caller frames, or 0
+A program that times pictures to the sound (a music visualiser, a
+player with a moving cursor) uses these: what is heard now is what
+was written audio_queued_frames() ago. Many OSS drivers only update
+the delay once per fragment, so smooth it.
+
+OSS fragments: audio.c asks for 16 fragments of 4096 bytes (about
+21 ms at 48 kHz stereo; -DAUDIO_OSS_FRAGMENT=0xMMMMSSSS to change).
+Some drivers pick huge fragments by themselves - ALSA's OSS emulation
+on Intel HDA chose 32 x 512 ms, and after the request 16 x 128 ms -
+and only count a fragment as queued once it is full. audio.c then
+adds the part being filled, so audio_queued_frames() is never less
+than what is really queued; with drivers that do count it, it can be
+up to one fragment more. A program that keeps only a little audio
+queued should therefore keep audio_fragment_frames() more than it
+aims for, or the device may run dry while a fragment is filling.
+-DAUDIO_DEBUG (or -DDEBUG_TIMING) prints the buffer the driver chose.
+
 Closing
     audio_close() – plays out the buffered audio, then closes
     audio_drop()  – discards the buffered audio and closes at once
