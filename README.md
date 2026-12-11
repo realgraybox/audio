@@ -110,8 +110,8 @@ a card themselves; audio.c picks it in this order:
        then ~/.asoundrc: defaults.pcm.card and defaults.pcm.device,
        or a pcm.!default block or string naming a card or "hw:1,0".
        Sound wizards (such as Puppy's) write this.
-    3. every playback device that exists (/dev/snd/pcmC*D*p for
-       TinyALSA, /dev/dsp, /dev/dsp1 ... for OSS), in order
+    3. every playback device that exists, cards 0-7, in order
+       (/dev/snd/pcmC*D*p for TinyALSA, /dev/dsp, /dev/dsp1 ... for OSS)
 ALSA's OSS emulation names card N /dev/dspN (card 0 is /dev/dsp).
 The line "Audio: TinyALSA hw:1,0, ..." or "Audio: OSS /dev/dsp1, ..."
 says which device was opened.
