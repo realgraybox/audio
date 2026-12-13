@@ -34,9 +34,18 @@ $XDG_RUNTIME_DIR/pulse/native, /run/user/<uid>/pulse/native,
 Optional settings:
 
     -DAUDIO_PULSE_APP_NAME="\"name\"" – name shown in the volume mixer
-    -DAUDIO_PULSE_LATENCY_MS=50 – server-side buffer length
+    -DAUDIO_PULSE_LATENCY_MS=200 – stream buffer length (default 200)
     -DAUDIO_PULSE_PERIOD_MS=20 – how much the server takes at a time
-        (default: the server decides from the buffer length)
+        (default 20; 0 = the server decides from the buffer length)
+
+The defaults favour playing without underruns over a short delay:
+with a period the whole AUDIO_PULSE_LATENCY_MS is the program's
+stream buffer, so 200 ms rides out a 150 ms stall of the program
+(measured with PulseAudio 16.1). The old default, 50 ms without a
+period, got a 37.5 ms stream buffer from PulseAudio, and a 30 ms stall
+already gave an underrun. A program that needs a short delay, such as
+a game, sets both lower, e.g. 60 and 10. Ctrl-C handlers should call
+audio_drop(), which does not wait for the buffer to play out.
     -DAUDIO_PULSE_STALL_MS=2000 – how long a write waits for room
 
 audio_write() waits only until the server has room for more audio,
@@ -75,15 +84,15 @@ libpulse uses) at most every 10 ms and counts from its answer in
 between. The server's buffer has two parts: the stream buffer, where
 writes go, and the part it keeps itself in front of the device
 (audio_fragment_frames()). A write waits when the stream buffer is
-full. With the default settings the server splits
-AUDIO_PULSE_LATENCY_MS about in half between them (PipeWire: 50 ms
-gives about 28 + 22 ms), so a program that keeps a target amount
-queued and must not wait in audio_write() needs
+full. With a period (the default) the server keeps only
+AUDIO_PULSE_PERIOD_MS itself and the whole AUDIO_PULSE_LATENCY_MS is
+stream buffer: midiero keeps 70 ms + one period queued with
+-DAUDIO_PULSE_LATENCY_MS=120 -DAUDIO_PULSE_PERIOD_MS=20. With
+-DAUDIO_PULSE_PERIOD_MS=0 the server splits AUDIO_PULSE_LATENCY_MS
+about in half between the two (PipeWire: 50 ms gives about 28 + 22 ms,
+PulseAudio 37.5 + 12.5 ms), so a program that keeps a target amount
+queued and must not wait in audio_write() then needs
 AUDIO_PULSE_LATENCY_MS well above target + audio_fragment_frames().
-With AUDIO_PULSE_PERIOD_MS set, the server keeps only that much itself
-and the whole AUDIO_PULSE_LATENCY_MS is stream buffer, which gives a
-lower delay for the same room: midiero keeps 70 ms + one period queued
-with -DAUDIO_PULSE_LATENCY_MS=120 -DAUDIO_PULSE_PERIOD_MS=20.
 
 Closing
     audio_close() – plays out the buffered audio, then closes
